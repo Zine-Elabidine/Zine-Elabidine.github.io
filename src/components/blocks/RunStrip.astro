@@ -1,0 +1,79 @@
+---
+// One row per setup, one mark per run, on a shared score axis, rendered at build time as SVG.
+// A run with any invalid first script is drawn as a cross instead of a dot, so the split never
+// rests on color alone; runs below `min` sit at the left edge with their score written out.
+interface Run { value: number; broken?: boolean; }
+interface Row { label: string; note?: string; runs: Run[]; highlight?: boolean; }
+interface Props {
+  rows: Row[];
+  min: number;
+  max: number;
+  ticks: number[];
+  unit?: string;
+  title?: string;
+  caption?: string;
+}
+const { rows, min, max, ticks, unit = '', title = 'Chart', caption } = Astro.props;
+
+const W = 640, L = 200, R = 16, T = 10, RH = 34, B = 34;
+const H = T + rows.length * RH + B;
+const px = (v: number) => L + ((Math.max(v, min) - min) / (max - min)) * (W - L - R);
+const cy = (i: number) => T + i * RH + RH / 2;
+---
+<figure class="block strip">
+  <div class="block-head"><span>{title}</span></div>
+  <div class="block-body">
+    <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label={title}>
+      {rows.map((r, i) => i % 2 === 0 && <rect x="0" y={T + i * RH} width={W} height={RH} class="band" />)}
+      {ticks.map((t) => (
+        <g>
+          <line x1={px(t)} x2={px(t)} y1={T} y2={H - B} class="grid" />
+          <text x={px(t)} y={H - B + 16} class="tick" text-anchor="middle">{t}{unit}</text>
+        </g>
+      ))}
+      {rows.map((r, i) => (
+        <g>
+          <text x="6" y={cy(i) - (r.note ? 3 : -4)} class={r.highlight ? 'lab hi' : 'lab'}>{r.label}</text>
+          {r.note && <text x="6" y={cy(i) + 11} class="note">{r.note}</text>}
+          {r.runs.map((run) => {
+            const x = px(run.value), y = cy(i);
+            return (
+              <g>
+                {run.broken
+                  ? <path d={`M${x - 5} ${y - 5}L${x + 5} ${y + 5}M${x - 5} ${y + 5}L${x + 5} ${y - 5}`} class="x" />
+                  : <circle cx={x} cy={y} r="5" class={r.highlight ? 'dot hi' : 'dot'} />}
+                <title>{run.value}{unit}{run.broken ? ', with invalid Python' : ''}</title>
+              </g>
+            );
+          })}
+          {(() => {
+            const off = r.runs.filter((run) => run.value < min).map((run) => run.value).sort((a, b) => a - b);
+            return off.length > 0 && <text x={px(min) + 9} y={cy(i) + 4} class="off">{`← ${off.join(', ')}`}</text>;
+          })()}
+        </g>
+      ))}
+    </svg>
+    <div class="legend">
+      <span><svg width="12" height="12"><circle cx="6" cy="6" r="5" class="dot" /></svg>all first scripts valid Python</span>
+      <span><svg width="12" height="12"><path d="M1 1L11 11M1 11L11 1" class="x" /></svg>at least one invalid script</span>
+    </div>
+  </div>
+  {caption && <figcaption class="block-cap">{caption}</figcaption>}
+</figure>
+
+<style>
+  svg { display: block; width: 100%; height: auto; }
+  .band { fill: var(--grid); }
+  .grid { stroke: var(--rule); stroke-width: 1; }
+  .tick { font: 11px var(--mono); fill: var(--muted); }
+  .lab { font: 12.5px var(--mono); fill: var(--ink); }
+  .lab.hi { font-weight: 600; fill: var(--accent); }
+  .note { font: 10.5px var(--mono); fill: var(--muted); }
+  .dot { fill: var(--chart-3); stroke: var(--surface); stroke-width: 1; }
+  .dot.hi { fill: var(--accent); fill-opacity: 1; }
+  .x { stroke: var(--ink); stroke-width: 2.2; fill: none; }
+  .off { font: 10.5px var(--mono); fill: var(--ink); }
+  .legend { display: flex; flex-wrap: wrap; gap: 16px; margin-top: 8px; font: 11px var(--mono); color: var(--muted); }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .legend svg { width: 12px; }
+</style>

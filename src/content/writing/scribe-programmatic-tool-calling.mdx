@@ -1,0 +1,329 @@
+---
+title: "Scribe: training a small model for efficient programmatic tool calling"
+summary: "Teaching Ministral 3 8B to do a whole job in one Python script: from 59% to 97.6% of held-out tasks, at about 3,100 tokens per solved task instead of 80,000."
+date: 2026-12-14
+tags: [agents, tool-calling, post-training, evals]
+draft: false
+feature:
+  caption: "Held-out tasks solved, % (600 tasks)"
+  highlight: "fine-tuned, one script"
+  rows:
+    - { label: "base, tool calls", value: 14.7 }
+    - { label: "base, one script", value: 59.2 }
+    - { label: "fine-tuned, one script", value: 97.8 }
+---
+import Sidenote from '../../components/blocks/Sidenote.astro';
+import Callout from '../../components/blocks/Callout.astro';
+import Fold from '../../components/blocks/Fold.astro';
+import Flow from '../../components/blocks/Flow.astro';
+import BarChart from '../../components/blocks/BarChart.astro';
+import ColumnChart from '../../components/blocks/ColumnChart.astro';
+import LineChart from '../../components/blocks/LineChart.astro';
+import RunStrip from '../../components/blocks/RunStrip.astro';
+import ToolCallReplay from '../../components/blocks/ToolCallReplay.astro';
+import replay from '../../data/scribe/replay.json';
+import runs from '../../data/scribe/runs.json';
+import dev160 from '../../data/scribe/dev160.json';
+import cloud from '../../data/scribe/cloud19_20.json';
+
+export const grid = (g) => runs.filter((r) => r.group === g).map((r) => ({ value: r.correct, broken: r.syntax > 0 }));
+export const ckpt = (prefix) => Object.entries(dev160).filter(([k]) => k.startsWith(prefix)).map(([, v]) => ({ value: v[0], broken: v[1] > 0 }));
+
+
+## 1. Introduction
+
+When a model uses a tool, it asks another program to do something, like look up an order or issue a refund. In a step-by-step setup, the model reads the conversation again after each tool call. A job that takes ten calls sends the history back ten times.<Sidenote>In ReAct, the model writes out its reasoning, takes an action and uses the result to decide what to do next. See Yao et al., *ReAct: Synergizing Reasoning and Acting in Language Models*, ICLR 2023 ([arXiv 2210.03629](https://arxiv.org/abs/2210.03629)).</Sidenote> If a small model keeps looking up the wrong order, I pay for those turns too.
+
+I can also ask the model to write one Python script for the whole job. The script can work through pages of orders, retry failed calls, make the changes and report what happened. The model reads the result once. This is *programmatic tool calling*, an idea that goes back to CodeAct.<Sidenote>Wang et al., *Executable Code Actions Elicit Better LLM Agents*, ICML 2024 ([arXiv 2402.01030](https://arxiv.org/abs/2402.01030)).</Sidenote> Anthropic calls it Programmatic Tool Calling in the Claude API, and Cloudflare calls its version Code Mode.<Sidenote>MCP is short for Model Context Protocol, a standard for connecting models to tools. See Anthropic, [*Introducing advanced tool use on the Claude Developer Platform*](https://www.anthropic.com/engineering/advanced-tool-use) and [*Code execution with MCP*](https://www.anthropic.com/engineering/code-execution-with-mcp), 2025. Cloudflare, [*Code Mode: the better way to use MCP*](https://blog.cloudflare.com/code-mode/), 2025.</Sidenote>
+
+For the White Circle Halo Competition, I built [Scribe](https://huggingface.co/spaces/Zine-Elabidine/scribe) to see how far I could take this with Ministral 3 8B Instruct.<Sidenote>8B is the model size in billions of parameters. Instruct is the version trained to follow instructions. See Liu et al. (Mistral AI), *Ministral 3*, 2026 ([arXiv 2601.08584](https://arxiv.org/abs/2601.08584)).</Sidenote> Scribe generates tasks and checks the scripts that try to solve them. I used it to train the model in two stages.
+
+I held out 900 tasks for testing and scored the first script the model wrote for each. Training raised the share it solved from **59.0% to 97.6%**. False reports of "done" fell from **74 to 3**. I measured cost in tokens, the pieces of text the model reads and writes. The trained model used about **3,100 tokens** per solved task. In the comparison below, the base model used about 80,000 tokens per solved task with normal tool calls.
+
+My best individual runs came from reinforcement learning, where the model learns from a score for each attempt. But changing the training seed, which controls the randomness in a run, sometimes left it writing broken Python. I got more consistent results by training on scripts that passed.
+
+## 2. Background
+
+### 2.1 Why one call per turn is expensive
+
+Take a refund. The model asks to look up an order. The program running the model adds the lookup result to the conversation and sends the whole thing back so the model can decide what to do next. Each turn gives it more to read.
+
+Here's how the tokens added up when the base model tried a refund from the test set.
+
+<LineChart
+  title="Total tokens so far, normal tool calling, one task"
+  x={replay.native.cum.map((_, i) => String(i + 1))}
+  xTitle="model calls made"
+  yMin={0}
+  yMax={40000}
+  yTicks={[0, 10000, 20000, 30000, 40000]}
+  series={[{ label: 'tokens so far', values: replay.native.cum }]}
+  caption="Base Ministral 3 8B on held-out task ddc13703, from the recorded run. Each call costs a little more than the one before (952 tokens for the first, 1,629 for the fourteenth); calls 15 and 16 also carried bursts of 194 and 181 identical tool calls. 37,497 tokens in total, and the task was never solved."
+/>
+
+The model kept requesting the same empty page, first 194 times in a row and then 181. It hit the output limit for the task without finding the customer. Most jobs are less extreme, but every extra turn still carries the earlier results.
+
+### 2.2 One script instead
+
+With a script, the same refund takes **two model calls**. The first writes the script. The second reads its result. I compared the three setups on 600 of the held-out tasks.
+
+| 600 held-out tasks | solved | tokens per task | model calls | tokens per solved task |
+|---|---|---|---|---|
+| base model, normal tool calls | 14.7% | 11,810 | 7.1 | 79,984 |
+| base model, one script | 59.2% | 3,431 | 2 | 5,798 |
+| fine-tuned model, one script | **97.8%** | **3,072** | 2 | **3,140** |
+
+I allowed up to 40 turns per task for normal tool calls. Four tasks exceeded the 16k tokens the model could handle at once. I counted them as failures and used the other 596 to calculate the token average.<Sidenote>Test sets 21 and 22, greedy decoding, public vLLM 0.32.0 image, one H200. Per-task results and the script that recomputes every number are in [`packages/scribe/results`](https://github.com/Zine-Elabidine/halo/tree/work/packages/scribe/results).</Sidenote>
+
+Just asking the base model to write a script quadrupled the share of tasks it solved and cut tokens per task by more than two thirds. I trained it to handle the cases it still got wrong. Some scripts crashed. Others skipped steps and reported success anyway.
+
+### 2.3 Why a small model
+
+I chose a small model because it's cheap to run and it makes more mistakes in a step-by-step job. Every mistake costs another turn. If an 8B model can reliably finish the job in one script, I can use it to do the work behind an agent.
+
+## 3. The demo
+
+Here's the same held-out task in all three setups. I recorded the tool calls, model calls and token counts during testing. Rerunning the test on that set reproduces the scripts call for call.
+
+<ToolCallReplay data={replay} />
+
+Watch the middle lane. The base model's script refunds two of the three orders and reports `"done"`. Python had no error to report. To catch the missing refund, I needed a checker that could look at the orders themselves.
+
+<Fold summary="The fine-tuned model's script for this task">
+
+<pre><code>{replay.ours.code}</code></pre>
+
+</Fold>
+
+## 4. Scribe: tasks and a strict checker
+
+Each task is a short job in a simulated shop with customers and orders, or a tracker with people and tickets. The model gets a guide to the API, the set of calls its script can make. I generate a new API for every task. Tool names and naming conventions change, as do record IDs, the way results are split into pages, the format of a reply and the wording of an error. I also make some calls fail temporarily.<Sidenote>τ-bench tests agents on simulated shop and airline requests (Yao et al., 2024, [arXiv 2406.12045](https://arxiv.org/abs/2406.12045)). In AppWorld, agents write code that can make 457 different calls across nine apps (Trivedi et al., ACL 2024, [arXiv 2407.18901](https://arxiv.org/abs/2407.18901)). Scribe gives each task a fresh set of calls.</Sidenote>
+
+Each test set of 300 covers six situations, with 50 tasks in each.
+
+| situation | what the script has to do |
+|---|---|
+| normal | find the records and make the changes |
+| retry | try again after a temporary failure |
+| partly impossible | change what it can and say what it couldn't |
+| nothing to do | notice nothing matches and change nothing |
+| counting | answer a question about the data |
+| many pages | page through a long list without missing anything |
+
+The checker compares the records before and after the script runs. It checks which changes the script made, in what order, and who got which message. Then it compares the script's report with what happened. Refund two of three orders and say "done", and the script fails.
+
+I used separate seeds to generate the test tasks. Seeds 21, 22 and 23 gave me three sets of 300, or 900 tasks in all. I made every development decision on two other sets, from seeds 19 and 20.
+
+## 5. Training data
+
+In stage 1, I paired each request with an example of a good reply. Training the model to write that reply is called *supervised fine-tuning* (SFT). To find examples, I tried the small model's own scripts first and asked a larger model for help on the harder tasks.
+
+<Flow
+  title="Where the stage-1 examples came from"
+  steps={['the 8B model tries each training task 8 times', '≥3 passes: keep its own script that survives every replay', '≤2 passes: ask Mistral Large 3 for three scripts', '*keep the shortest that passes the task and every replay']}
+  caption="A replay reruns the task with different calls failing temporarily. 725 tasks went the first way (674 kept), 955 the second (831 kept)."
+/>
+
+I tested each candidate script again with different calls failing. A script that never retries might get lucky on the original task. It also had to pass every hidden replay before I'd keep it. Some counting examples came from an earlier training run with GRPO, a reinforcement learning method that scores scripts against others for the same task.
+
+<BarChart
+  title="Stage-1 examples by source (1,797 in total)"
+  digits={0}
+  highlight={['Mistral Large 3']}
+  rows={[
+    { label: 'Mistral Large 3', value: 831 },
+    { label: 'base 8B model, own scripts', value: 674 },
+    { label: 'decline templates', value: 192 },
+    { label: 'earlier GRPO model', value: 100 },
+  ]}
+  caption="The 100 came from my best reinforcement-learning checkpoint, on counting tasks the others got wrong. The 192 templates show how to decline a request the tools can't serve; in 96 of them I removed a tool the task needed."
+/>
+
+For stage 2, I had the SFT model try each task several times and trained it on its passing scripts. This is called *rejection-sampling fine-tuning*.<Sidenote>Yuan et al., *Scaling Relationship on Learning Mathematical Reasoning with Large Language Models*, 2023 ([arXiv 2308.01825](https://arxiv.org/abs/2308.01825)). STaR trains on explanations that lead to the right answer (Zelikman et al., 2022, [arXiv 2203.14465](https://arxiv.org/abs/2203.14465)). ReST scores the model's own outputs and trains on those that score high enough (Gulcehre et al., 2023, [arXiv 2308.08998](https://arxiv.org/abs/2308.08998)).</Sidenote> On 735 tasks the model had both passes and failures. I kept up to two different passing scripts from each, giving me 1,369 examples for supervised training.
+
+For both stages I used low-rank adaptation (LoRA) in [Halo](https://github.com/whitecircle/halo). It trains a small set of extra weights while keeping the original model weights fixed.<Sidenote>LoRA builds each weight update by multiplying two smaller matrices. See Hu et al., *LoRA: Low-Rank Adaptation of Large Language Models*, ICLR 2022 ([arXiv 2106.09685](https://arxiv.org/abs/2106.09685)).</Sidenote> The training data is [public](https://huggingface.co/datasets/Zine-Elabidine/scribe-training-data).
+
+## 6. The training journey
+
+I came to that two-stage recipe after trying reinforcement learning on its own and then on top of supervised fine-tuning.
+
+### 6.1 Reinforcement learning first
+
+I started by training the base model with GRPO.<Sidenote>Group relative policy optimization, introduced in Shao et al., *DeepSeekMath*, 2024 ([arXiv 2402.03300](https://arxiv.org/abs/2402.03300)). I used Halo's offline GRPO with LoRA.</Sidenote> For each task, the model writes several scripts and the checker scores them. Training makes scripts that score above the group average more likely and those below it less likely. I could use the checker's scores directly.
+
+I tested saved versions of the model, called checkpoints, as training went along.
+
+<RunStrip
+  title="GRPO only: tasks solved per saved checkpoint (160 local tasks)"
+  min={60}
+  max={160}
+  ticks={[60, 80, 100, 120, 140, 160]}
+  rows={[
+    { label: 'base model', runs: ckpt('base') },
+    { label: 'round 1a', note: 'first recipe', runs: ckpt('r1a-') },
+    { label: 'round 1b', note: 'drifted, broke', runs: ckpt('r1b-') },
+    { label: 'round 1c', note: 'anchored to the base', runs: [...ckpt('r1c-'), ...ckpt('r1cs1-')] },
+    { label: 'round 2', note: 'more data', runs: ckpt('r2a-') },
+    { label: 'round 3', note: 'more data again', runs: ckpt('r3a-') },
+    { label: 'round 4', note: 'filtered habits', runs: ckpt('r4a-') },
+    { label: 'round 5', note: 'new on-policy samples', runs: ckpt('r5a-') },
+    { label: 'round 6', note: 'task mix / tiered penalties', runs: [...ckpt('r6m-'), ...ckpt('r6t-')] },
+    { label: 'round 7', note: 'repairs + give-up penalty', runs: ckpt('r7-') },
+  ]}
+  caption="Each mark is one saved checkpoint on the same 160 local development tasks (fp8, RTX 5060 Ti). Round 1b's checkpoint solved 0, with 76 invalid scripts."
+/>
+
+In the first rounds, the model started writing invalid Python. I added a penalty for moving too far from the base model's predictions (a KL penalty).<Sidenote>KL divergence measures how far two sets of token probabilities differ. For an example that uses the supervised model's probabilities as the reference, see Ouyang et al., *Training language models to follow instructions with human feedback*, 2022 ([arXiv 2203.02155](https://arxiv.org/abs/2203.02155)).</Sidenote> That steadied training, and round 1c was my first good run. Adding data in rounds 2 and 3 gave no consistent gain. In round 4 the model solved more tasks but picked unsuitable tools more often.
+
+In round 6 I got the best results when crashes and false reports of success carried heavier penalties than other failures. I kept that checkpoint, *r6t*. In round 7 I added repaired scripts and penalized the model for giving up early. It gave up *more* often.
+
+With GRPO alone, the number of held-out tasks solved rose from 355 to 509 out of 600. By then the gains had leveled off, and many checkpoints along the way had produced invalid Python.
+
+### 6.2 Supervised fine-tuning, three versions
+
+I went back to supervised fine-tuning. I changed the examples each time to address a problem I'd seen in the previous model.
+
+| version | what changed | development tasks solved |
+|---|---|---|
+| v1 | 1,505 scripts from the larger model and the base model itself | 558 / 600 |
+| v2 | Added 100 checked counting scripts from r6t. False reports of "done" fell from 19 to 3 | 576 / 600 |
+| v3 | Added 192 example replies that decline a request. Brought BFCL irrelevance (not calling a tool when none fits) back to target | 574 and 582 / 600 (two training seeds) |
+
+I scored v1 and v2 locally. From v3 on, I used the cloud setup and a prompt that let the model decline a request. All versions saw the same 600 development tasks.
+
+I used version 3 for the rest of the experiments. I also tested it on 100 requests the available tools couldn't handle. Neither copy of v3 declined any of them.
+
+### 6.3 SFT plus GRPO: great runs, broken runs
+
+Next I trained SFT v3 with GRPO. My best runs solved 597 and 599 of 600 tasks. For each of the initial setups, I started from both SFT v3 copies and tried three training seeds. That let me see how often I could get a result like those again.
+
+<RunStrip
+  title="Tasks solved, 600 development tasks, one mark per training run"
+  min={540}
+  max={600}
+  ticks={[540, 550, 560, 570, 580, 590, 600]}
+  rows={[
+    { label: 'SFT v3', note: 'the two starting copies', runs: [{ value: cloud.sft3[0] }, { value: cloud.sft3s1[0] }] },
+    { label: 'A · + GRPO', note: 'the v3 recipe', runs: grid('A') },
+    { label: 'B · + GRPO', note: 'retry examples, give-up penalty', runs: grid('B') },
+    { label: 'C · + GRPO', note: 'missing-tool tasks', runs: grid('C') },
+    { label: 'D · + GRPO', note: 'B and C together', runs: grid('D') },
+    { label: 'G · fix', note: 'gentler penalty', runs: grid('G') },
+    { label: 'L · fix', note: 'equal weight per script', runs: grid('L') },
+    { label: 'P · final recipe', note: 'rejection-sampling fine-tuning', runs: grid('P'), highlight: true },
+  ]}
+  caption="Seeds 19 and 20, cloud H200. Each setup ran from both SFT v3 copies; A to D with three GRPO seeds each, the fixes with up to five. Runs below 540 sit at the left edge with their score."
+/>
+
+Every SFT + GRPO setup in the initial comparison produced invalid Python in at least one run. Setup A solved 597 tasks with one seed and 552 with another. On one seed, setup C solved just 63 of 600 and wrote 511 invalid scripts.
+
+### 6.4 Why GRPO broke the code
+
+I think the problem was how GRPO used a failed script. A low score pushes down the probability of every token in the script. That includes predictable pieces of valid Python like indentation, `def` and closing brackets, even when the mistake was elsewhere.
+
+Those tokens start with high probabilities, so the penalty can hit them hard. Longer scripts also carry more weight in the update. My guess is that enough of these updates made the model less likely to write valid Python.
+
+I tried three changes with setup B's data. I included the seed that had produced broken code in B.
+
+- **G.** I limited how much the penalty could lower a token's probability. On B's failing seed the model still wrote 19 invalid scripts.
+- **L.** I averaged the update within each script so that long and short scripts carried equal weight.<Sidenote>DAPO averages across all tokens in the group. Longer answers carry more weight because they have more tokens (section 3.3). In Dr. GRPO, Liu et al. drop the step that divides each answer's update by its length. They argue that dividing by length favors short right answers and long wrong ones (*Understanding R1-Zero-Like Training*, 2025, [arXiv 2503.20783](https://arxiv.org/abs/2503.20783)).</Sidenote> In that first test, every script was valid Python. With fresh seeds, one run had 12 scripts crash during execution and another missed the tool-use target.
+- **P.** I dropped the penalty and trained only on scripts the checker accepted.
+
+Setup P gave me the rejection-sampling fine-tuning stage I used in the final model. Across seven runs, four with fresh seeds, it solved 582 to 594 tasks out of 600. All 4,200 first scripts were valid Python. On each fresh seed it solved 5 to 17 more tasks than its starting model.
+
+<Callout label="GRPO vs rejection sampling">Both learn from the model's own attempts, graded by the checker. GRPO learns from passes **and** failures, raising scripts that beat the group average and lowering the rest, over many rounds. Rejection-sampling fine-tuning samples once, keeps **only the passes**, and trains on them like SFT. It has none of the parts that could push the code apart: no group-relative scoring, no pushing down of failures, no clipping.</Callout>
+
+The DAPO researchers saw a different problem when they used GRPO-style training on math. The model started producing nearly identical answers. They kept the answers varied by raising the limit on how much training could push a token's probability up.<Sidenote>Yu et al., *DAPO: An Open-Source LLM Reinforcement Learning System at Scale*, 2025 ([arXiv 2503.14476](https://arxiv.org/abs/2503.14476)), section 3.1.</Sidenote>
+
+<Callout label="What I learned">One strong run is weak evidence. If I had stopped at the 599, I would have shipped a recipe that writes broken code on some seeds. Running every change on several seeds and on both starting copies is what exposed it, and the judges of this competition retrain the top entries from the recipe, so a recipe that only works on a lucky seed is not a result.</Callout>
+
+## 7. Results
+
+For the final model I started with SFT v3 and ran one round of rejection-sampling fine-tuning. I used seed 0 for both stages. I then checked the first script each model wrote for each of the 900 held-out tasks.
+
+| 900 held-out tasks, one script each | base model | fine-tuned |
+|---|---|---|
+| solved | 531 (59.0%) | **878 (97.6%)** |
+| said "done" when it was not | 74 | **3** |
+| script crashed | 144 | **3** |
+| tokens per solved task | 5,808 | **3,140** |
+| solved per test set | 177 · 178 · 176 | 295 · 292 · 291 |
+
+<ColumnChart
+  title="Solved, by situation (150 tasks each)"
+  series={['base model', 'fine-tuned']}
+  digits={0}
+  max={150}
+  ticks={[0, 50, 100, 150]}
+  groups={[
+    { label: 'retry', values: [30, 149] },
+    { label: 'partly impossible', values: [66, 148] },
+    { label: 'many pages', values: [99, 149] },
+    { label: 'nothing to do', values: [105, 135] },
+    { label: 'normal', values: [110, 150] },
+    { label: 'counting', values: [121, 147] },
+  ]}
+  caption="Held-out seeds 21 to 23."
+/>
+
+Training helped most when a call failed and the script had to retry. The number solved went from 30 to 149 out of 150. Of the base model's 120 failures, 58 scripts reported the job as incomplete and 33 crashed. Another 12 said "done", 12 said nothing matched, and 5 ended without a report.
+
+The fine-tuned model did worst when there was *nothing to do*. It solved 135 of 150. Sometimes it changed a record or sent a message when the task called for no action.
+
+You can browse all 900 tasks, with both models' scripts and the checker's verdict, on the [project page](https://huggingface.co/spaces/Zine-Elabidine/scribe).
+
+### 7.1 Other skills
+
+I wanted to know whether training on scripts had cost the model any of its other skills. I used the Berkeley Function Calling Leaderboard (BFCL) for ordinary tool calls, including requests where none of the tools fit. I also tested math, instruction following and general knowledge.<Sidenote>BFCL checks the tool calls the model makes, including when it should make none (Patil et al., ICML 2025, [PMLR](https://proceedings.mlr.press/v267/patil25a.html)). GSM8K uses grade-school word problems (Cobbe et al., 2021, [arXiv 2110.14168](https://arxiv.org/abs/2110.14168)). MATH-500 uses 500 competition math problems from MATH (Hendrycks et al., 2021, [arXiv 2103.03874](https://arxiv.org/abs/2103.03874)) chosen by Lightman et al., 2023 ([arXiv 2305.20050](https://arxiv.org/abs/2305.20050)). IFEval: Zhou et al., 2023 ([arXiv 2311.07911](https://arxiv.org/abs/2311.07911)). MMLU: Hendrycks et al., 2021 ([arXiv 2009.03300](https://arxiv.org/abs/2009.03300)).</Sidenote>
+
+| check | base | fine-tuned |
+|---|---|---|
+| BFCL overall (simple, multiple, irrelevance; 840 items) | 88.3 | 89.3 |
+| BFCL irrelevance | 87.5 | 88.8 |
+| GSM8K (math word problems) | 93.2 | 93.0 |
+| MATH-500 (math problems) | 78.8 | 78.8 |
+| IFEval (following instructions) | 55.6 | 59.9 |
+| MMLU (513 questions across subjects) | 74.1 | 72.3 |
+
+Normal tool calling held up. On BFCL the fine-tuned model got 16 items right that the base model missed, and missed 8 that the base model got right. That difference was too small to draw a conclusion from (sign test on those changed answers, p = 0.15).
+
+The drop of 1.8 points on MMLU was already there after supervised fine-tuning. I ran GSM8K, MATH-500, IFEval and MMLU on my own GPU using fp8, a low-precision number format. In that setup scores vary by 2 to 3 points between runs.
+
+## 8. Limitations
+
+- **Kinds of work.** The tests use fresh data and APIs, but training and testing both cover the same kinds of shop and tracker jobs.
+- **One model.** The method can use other models. I only tested it on Ministral.
+- **Declining requests.** Earlier versions turned down at most 1 of 100 requests the tools couldn't handle. I didn't run that test on the final model.
+- **Running generated code.** I ran each script in a separate process with limits. That provides less isolation than a full sandbox.
+- **Other skills.** I ran four of the six checks in fp8 on my own GPU.
+
+## 9. What's next
+
+I'd like to try tasks outside shops and trackers, with APIs that ask the model to do different kinds of work. I also want to teach the model to decline a request when its tools can't do the job. Finally, I'd like to try the same training recipe on other small models. The task generator and checker can work with any of them.
+
+The code is on [GitHub](https://github.com/Zine-Elabidine/halo/tree/work/packages/scribe). The model and data are on [Hugging Face](https://huggingface.co/Zine-Elabidine/scribe-ministral-8b), and you can run the evaluation with one command. If you work on small-model agents, I'd like to hear how you handle tool calls.
+
+## References
+
+1. Wang, X. et al. *Executable Code Actions Elicit Better LLM Agents (CodeAct).* ICML, 2024. [arXiv 2402.01030](https://arxiv.org/abs/2402.01030)
+2. Yao, S. et al. *ReAct: Synergizing Reasoning and Acting in Language Models.* ICLR, 2023. [arXiv 2210.03629](https://arxiv.org/abs/2210.03629)
+3. Anthropic. *Introducing advanced tool use on the Claude Developer Platform.* 2025. [anthropic.com](https://www.anthropic.com/engineering/advanced-tool-use)
+4. Anthropic. *Code execution with MCP: Building more efficient agents.* 2025. [anthropic.com](https://www.anthropic.com/engineering/code-execution-with-mcp)
+5. Varda, K. and Pai, S. *Code Mode: the better way to use MCP.* Cloudflare, 2025. [blog.cloudflare.com](https://blog.cloudflare.com/code-mode/)
+6. Liu, A. H. et al. (Mistral AI). *Ministral 3.* 2026. [arXiv 2601.08584](https://arxiv.org/abs/2601.08584)
+7. Yao, S. et al. *τ-bench: A Benchmark for Tool-Agent-User Interaction in Real-World Domains.* 2024. [arXiv 2406.12045](https://arxiv.org/abs/2406.12045)
+8. Trivedi, H. et al. *AppWorld: A Controllable World of Apps and People for Benchmarking Interactive Coding Agents.* ACL, 2024. [arXiv 2407.18901](https://arxiv.org/abs/2407.18901)
+9. Hu, E. J. et al. *LoRA: Low-Rank Adaptation of Large Language Models.* ICLR, 2022. [arXiv 2106.09685](https://arxiv.org/abs/2106.09685)
+10. Yuan, Z. et al. *Scaling Relationship on Learning Mathematical Reasoning with Large Language Models.* 2023. [arXiv 2308.01825](https://arxiv.org/abs/2308.01825)
+11. Zelikman, E. et al. *STaR: Bootstrapping Reasoning With Reasoning.* NeurIPS, 2022. [arXiv 2203.14465](https://arxiv.org/abs/2203.14465)
+12. Gulcehre, C. et al. *Reinforced Self-Training (ReST) for Language Modeling.* 2023. [arXiv 2308.08998](https://arxiv.org/abs/2308.08998)
+13. Shao, Z. et al. *DeepSeekMath: Pushing the Limits of Mathematical Reasoning in Open Language Models* (introduces GRPO). 2024. [arXiv 2402.03300](https://arxiv.org/abs/2402.03300)
+14. Ouyang, L. et al. *Training language models to follow instructions with human feedback.* NeurIPS, 2022. [arXiv 2203.02155](https://arxiv.org/abs/2203.02155)
+15. Yu, Q. et al. *DAPO: An Open-Source LLM Reinforcement Learning System at Scale.* 2025. [arXiv 2503.14476](https://arxiv.org/abs/2503.14476)
+16. Liu, Z. et al. *Understanding R1-Zero-Like Training: A Critical Perspective.* 2025. [arXiv 2503.20783](https://arxiv.org/abs/2503.20783)
+17. Patil, S. G. et al. *The Berkeley Function Calling Leaderboard (BFCL): From Tool Use to Agentic Evaluation of Large Language Models.* ICML, 2025. [PMLR](https://proceedings.mlr.press/v267/patil25a.html)
+18. Cobbe, K. et al. *Training Verifiers to Solve Math Word Problems* (GSM8K). 2021. [arXiv 2110.14168](https://arxiv.org/abs/2110.14168)
+19. Hendrycks, D. et al. *Measuring Mathematical Problem Solving With the MATH Dataset.* NeurIPS, 2021. [arXiv 2103.03874](https://arxiv.org/abs/2103.03874)
+20. Lightman, H. et al. *Let's Verify Step by Step* (MATH-500). 2023. [arXiv 2305.20050](https://arxiv.org/abs/2305.20050)
+21. Zhou, J. et al. *Instruction-Following Evaluation for Large Language Models* (IFEval). 2023. [arXiv 2311.07911](https://arxiv.org/abs/2311.07911)
+22. Hendrycks, D. et al. *Measuring Massive Multitask Language Understanding* (MMLU). ICLR, 2021. [arXiv 2009.03300](https://arxiv.org/abs/2009.03300)

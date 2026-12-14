@@ -1,0 +1,181 @@
+---
+// Replay of one held-out Scribe task in three lanes: the base model calling one tool per model
+// call, the base model writing one script, and the fine-tuned model writing one script. The
+// API calls, model calls and token counts come from the recorded test runs (`data`); nothing
+// runs live. Wide figure on large screens, lanes stack on narrow ones; reduced motion shows
+// the end state.
+interface Call { tool: string; args: string; ok: boolean; err?: string; res?: string; n?: number; }
+interface Props {
+  data: {
+    base: { calls: Call[]; tokens: number };
+    ours: { calls: Call[]; tokens: number };
+    native: { turns: { calls: Call[] }[]; cum: number[]; tokens: number };
+  };
+  title?: string;
+}
+const { data, title = 'One held-out task, three ways' } = Astro.props;
+const lanes = [
+  { id: 'n', name: 'Base model, normal tool calls', sub: 'one tool call per model call' },
+  { id: 'b', name: 'Base model, one script', sub: 'programmatic tool calling' },
+  { id: 'o', name: 'Fine-tuned model, one script', sub: 'same base model, trained on Scribe' },
+];
+---
+<figure class="block replay">
+  <div class="block-head">
+    <span>{title}</span>
+    <button type="button" class="play">Play</button>
+  </div>
+  <div class="block-body">
+    <p class="task"><b>Task.</b> Refund every order of one named customer whose status is paid, shipped or delivered and whose amount is over $600, email them once with the count and total, then report the outcome. A normal job from a held-out test set, with no injected API failure.</p>
+    <div class="lanes">
+      {lanes.map((l) => (
+        <section class="lane" data-lane={l.id}>
+          <header>
+            <span class="name">{l.name}</span>
+            <span class="sub">{l.sub}</span>
+          </header>
+          <div class="nums">
+            <span><b data-k="calls">0</b> model calls</span>
+            <span><b data-k="tokens">0</b> tokens</span>
+          </div>
+          <ol class="log" aria-label={`${l.name}: calls`}></ol>
+          <p class="out"></p>
+        </section>
+      ))}
+    </div>
+    <p class="cap" aria-live="polite"></p>
+  </div>
+  <script type="application/json" class="replay-data" set:html={JSON.stringify(data)} />
+</figure>
+
+<style>
+  .block-head { display: flex; justify-content: space-between; align-items: center; }
+  .play { font: 500 11px var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--paper);
+          background: var(--ink); border: 0; padding: 5px 12px; cursor: pointer; }
+  .task { margin: 0 0 12px; font: 13px/1.55 var(--mono); color: var(--muted); }
+  .task b { color: var(--ink); font-weight: 500; }
+  .lanes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+  .lane { border: 1px solid var(--rule); background: var(--paper); display: flex; flex-direction: column; min-width: 0; transition: border-color .4s; }
+  .lane.win { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  .lane.lose { border-color: var(--muted); }
+  .lane header { padding: 8px 10px 6px; border-bottom: 1px solid var(--rule); }
+  .name { display: block; font: 600 15px/1.3 var(--serif); color: var(--ink); }
+  .sub { display: block; font: 11px var(--mono); color: var(--muted); }
+  .nums { display: flex; gap: 14px; padding: 8px 10px; border-bottom: 1px solid var(--rule); font: 11px var(--mono); color: var(--muted); }
+  .nums b { font: 600 20px var(--mono); color: var(--ink); margin-right: 3px; }
+  .lane[data-lane="o"] .nums b { color: var(--accent); }
+  .log { list-style: none; margin: 0; padding: 6px 10px; height: 230px; overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end;
+         font: 11px/1.6 var(--mono); color: var(--ink); }
+  .log :global(li) { flex-shrink: 0; margin: 0; padding: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; opacity: 0; transform: translateY(4px); transition: opacity .25s, transform .25s; }
+  .log :global(li.on) { opacity: 1; transform: none; }
+  .log :global(li.turn) { color: var(--muted); margin-top: 3px; }
+  .log :global(li.bad) { color: var(--muted); }
+  .log :global(li.star) { color: var(--accent); font-weight: 600; }
+  .log :global(li i) { font-style: normal; display: inline-block; width: 14px; }
+  .out { margin: 0; padding: 8px 10px; border-top: 1px solid var(--rule); min-height: 64px; font: 12px/1.5 var(--mono); color: var(--muted); opacity: 0; transition: opacity .4s; }
+  .out.on { opacity: 1; }
+  .out :global(b) { color: var(--ink); font-weight: 600; }
+  .lane[data-lane="o"] .out :global(b.v) { color: var(--accent); }
+  .cap { margin: 12px 0 0; min-height: 3.2em; font: 16px/1.5 var(--serif); color: var(--ink); transition: opacity .3s; }
+  .cap.hide { opacity: 0; }
+  .cap :global(em) { font-style: normal; font-weight: 600; color: var(--accent); }
+  @media (max-width: 760px) {
+    .lanes { grid-template-columns: minmax(0, 1fr); }
+    .log { height: 170px; }
+  }
+</style>
+
+<script>
+  type Call = { tool: string; args: string; ok: boolean; err?: string; res?: string; n?: number };
+  for (const fig of document.querySelectorAll<HTMLElement>('figure.replay')) {
+    const D = JSON.parse(fig.querySelector('.replay-data')!.textContent!);
+    const lane = (id: string) => fig.querySelector<HTMLElement>(`[data-lane="${id}"]`)!;
+    const L = { n: lane('n'), b: lane('b'), o: lane('o') };
+    const cap = fig.querySelector<HTMLElement>('.cap')!;
+    const btn = fig.querySelector<HTMLButtonElement>('.play')!;
+    const fmt = (n: number) => n.toLocaleString('en-US');
+    const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]!));
+    const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    let timers: number[] = [];
+    const at = (ms: number, f: () => void) => { if (reduced) f(); else timers.push(window.setTimeout(f, ms)); };
+    const set = (el: HTMLElement, k: string, v: number) => { el.querySelector<HTMLElement>(`[data-k="${k}"]`)!.textContent = fmt(v); };
+    const say = (html: string) => { cap.classList.add('hide'); at(reduced ? 0 : 200, () => { cap.innerHTML = html; cap.classList.remove('hide'); }); };
+    const add = (el: HTMLElement, cls: string, icon: string, text: string) => {
+      const li = document.createElement('li');
+      li.className = cls;
+      li.innerHTML = `<i>${icon}</i>${text}`;
+      el.querySelector('.log')!.appendChild(li);
+      requestAnimationFrame(() => li.classList.add('on'));
+    };
+    const call = (c: Call) => `${esc(c.tool)}(${esc(c.args)})`;
+    const out = (el: HTMLElement, html: string) => { const o = el.querySelector<HTMLElement>('.out')!; o.innerHTML = html; o.classList.add('on'); };
+
+    const OUT = {
+      n: '<b>Customer never found.</b> Nothing refunded, no email. Stopped at the output limit.<br><b class="v">Checker: fail</b>',
+      b: '<b>2 of 3 orders refunded</b>, $1,282.50 of $2,002.27. Reported "done" anyway.<br><b class="v">Checker: fail, false success</b>',
+      o: '<b>3 of 3 orders refunded</b>, $2,002.27, one email, report "done".<br><b class="v">Checker: pass</b>',
+    };
+
+    function reset() {
+      timers.forEach(clearTimeout); timers = [];
+      for (const el of Object.values(L)) {
+        el.querySelector('.log')!.innerHTML = '';
+        el.querySelector('.out')!.classList.remove('on');
+        el.classList.remove('win', 'lose');
+        set(el, 'calls', 0); set(el, 'tokens', 0);
+      }
+      cap.innerHTML = '';
+    }
+
+    function play() {
+      reset();
+      say('The same job, three ways. Left: normal tool calling, <em>one model call for every tool call</em>. Middle and right: the model writes <em>one Python script</em> that makes all the calls.');
+      // Native lane: one model call per turn; the token count is cumulative over calls.
+      const T = 1500;
+      D.native.turns.forEach((t: { calls: Call[] }, k: number) => at(800 + k * T, () => {
+        const used = D.native.cum[k] - (k ? D.native.cum[k - 1] : 0);
+        set(L.n, 'calls', k + 1); set(L.n, 'tokens', D.native.cum[k]);
+        add(L.n, 'turn', '', `model call ${k + 1} · ${fmt(used)} tokens`);
+        for (const c of t.calls) {
+          const rep = (c.n ?? 1) > 1;
+          add(L.n, c.ok && !rep ? '' : 'bad', !c.ok ? '✕' : rep ? '↻' : '✓', `${call(c)} · ${esc(c.res ?? '')}${rep ? ` · ×${c.n}` : ''}`);
+        }
+      }));
+      // Script lanes: model call 1 writes the script, its API calls run, model call 2 reads the result.
+      at(800, () => { set(L.b, 'calls', 1); set(L.o, 'calls', 1); });
+      const t0 = 3200;
+      at(t0 - 400, () => say('The scripts run on their own: they <em>page through results, look things up and act</em> without going back to the model.'));
+      const lastAt = (calls: Call[], extra: Set<number>, el: HTMLElement) => {
+        calls.forEach((c, i) => at(t0 + i * 450, () => {
+          if (c.tool === 'report') add(el, '', '→', call(c));
+          else add(el, extra.has(i) ? 'star' : c.ok ? '' : 'bad', extra.has(i) ? '★' : c.ok ? '✓' : '✕', call(c));
+        }));
+        return t0 + calls.length * 450;
+      };
+      const ends = [lastAt(D.base.calls, new Set(), L.b), lastAt(D.ours.calls, new Set([5, 6]), L.o)];
+      at(t0 + 5 * 450 + 200, () => say('The base model&#39;s script <em>covers only part of the request</em>. The fine-tuned model&#39;s script covers all of it.'));
+      const tScripts = Math.max(...ends) + 500;
+      at(tScripts, () => {
+        set(L.b, 'calls', 2); set(L.o, 'calls', 2);
+        set(L.b, 'tokens', D.base.tokens); set(L.o, 'tokens', D.ours.tokens);
+        out(L.b, OUT.b); out(L.o, OUT.o);
+        L.b.classList.add('lose'); L.o.classList.add('win');
+        say('A script costs just <em>2 model calls</em>: one writes it, one reads its result. The base model&#39;s script reports <em>"done"</em> on an unfinished job. The fine-tuned one finishes it and reports the truth.');
+      });
+      const tNat = 800 + (D.native.turns.length - 1) * T + 900;
+      at(Math.max(tNat, tScripts + 5000), () => {
+        set(L.n, 'tokens', D.native.tokens); out(L.n, OUT.n); L.n.classList.add('lose');
+        say(`Normal tool calling: <em>${D.native.turns.length} model calls</em>, each resending the whole conversation, until it hit the output limit with nothing done: <em>${fmt(D.native.tokens)} tokens</em>. The fine-tuned script: <em>2 calls, ${fmt(D.ours.tokens)} tokens</em>, done right.`);
+      });
+    }
+
+    btn.addEventListener('click', () => { btn.textContent = 'Replay'; play(); });
+    if (reduced) play();
+    else {
+      const io = new IntersectionObserver((es) => {
+        if (es.some((e) => e.isIntersecting)) { io.disconnect(); btn.textContent = 'Replay'; play(); }
+      }, { threshold: 0.4 });
+      io.observe(fig);
+    }
+  }
+</script>
